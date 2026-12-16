@@ -89,7 +89,7 @@ configuration:
         description: Optional sensor for the battery charge level in percent.
       battery_discharge_threshold_w:
         name: Battery-priority discharge threshold
-        description: Battery discharge up to this value in watts is tolerated as a short load spike. Above it, OpenPool stops the heat pump immediately when prefer battery charging is enabled.
+        description: With charging priority on, any discharge blocks PV starts. During operation the PV stop delay applies up to this wattage. Above it, OpenPool stops heating on the next sample.
       prefer_battery_charging:
         name: Prefer battery charging
         description: OpenPool releases the heat pump only when enough PV surplus remains after house consumption and current battery charging. If the battery is not charging and surplus still remains, it is treated as full.

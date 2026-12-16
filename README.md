@@ -45,7 +45,7 @@ Logik mit den ohnehin vorhandenen Home-Assistant-Entitaeten.
 - Abschaltbare Batterielogik fuer Anlagen ohne Batteriespeicher.
 - Wettersteuerung als Empfehlung oder Automatik fuer Badebetrieb und
   Schlechtwetterprofil.
-- Provider-neutrale Wetter-Entitaet, nur zwei Vorhersageabrufe pro Tag.
+- Wettervorhersage mit 12-Stunden-Cache und Aktualisierung zum Tageswechsel.
 - Live-Sync zwischen mehreren offenen Oberflaechen.
 - Persistenter Controller-State in `/data/openpool_state.json`.
 - Konfiguration komplett ueber Home Assistant Add-on-Optionen.
@@ -74,8 +74,10 @@ Besonders wichtig sind:
   `energy.positive_battery_value_is_charge` verwendet werden oder getrennt
   `energy.battery_charge_sensor` und `energy.battery_discharge_sensor`.
   `energy.battery_soc_sensor` zeigt optional den Batterie-Ladezustand an.
-  `energy.battery_discharge_threshold_w` legt fest, welche kurze
-  Batterie-Entladespitze bei Batterie-Prioritaet noch toleriert wird.
+  Bei Batterie-Prioritaet verhindert jede gemessene Entladung einen PV-Start.
+  Im Betrieb wird eine Entladung bis `energy.battery_discharge_threshold_w`
+  maximal fuer die PV-Stoppzeit toleriert, darueber erfolgt der Stoppbefehl
+  beim naechsten Messzyklus.
   `energy.prefer_battery_charging` sorgt dafuer, dass OpenPool die Waermepumpe
   erst freigibt, wenn nach Hausverbrauch und Batterieladung noch genug
   PV-Ueberschuss bleibt. Wenn die Batterie nicht laedt und trotzdem
@@ -86,14 +88,15 @@ Besonders wichtig sind:
   Temperaturen
 
 `Heizung Ein` und `Nachtbaden` sind bewusste manuelle Overrides. Sie umgehen die
-PV-/Batterieautomatik, brauchen aber weiterhin Pumpenflow und Hauptfreigabe.
+PV-/Batterieautomatik, brauchen aber weiterhin einen bestaetigten
+Pumpenschalter und die Hauptfreigabe. Der Schalter misst keinen Durchfluss.
 
 Wenn diese Entitaeten nicht passen, kann OpenPool starten, aber keine sauberen
 Entscheidungen treffen oder Befehle an die richtigen Geraete senden.
 
 ## Installation
 
-1. In Home Assistant **Einstellungen -> Add-ons -> Add-on Store** oeffnen.
+1. In Home Assistant **Einstellungen -> Apps** und den Store oeffnen.
 2. Unter **Repositories** dieses Repository hinzufuegen:
    `https://github.com/cococheaf/ha-openpool`
 3. Store neu laden und **OpenPool** installieren.

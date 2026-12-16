@@ -45,7 +45,7 @@ Assistant entities that already exist in the installation.
 - Battery logic can be disabled for installations without battery storage.
 - Weather control as recommendation or automation for swim mode and bad weather
   mode.
-- Provider-neutral weather entity with only two forecast refreshes per day.
+- Daily forecast with a 12-hour cache and refresh at local midnight.
 - Live sync between multiple open interfaces.
 - Persistent controller state in `/data/openpool_state.json`.
 - Configuration through Home Assistant add-on options.
@@ -74,8 +74,9 @@ Especially important:
   `energy.positive_battery_value_is_charge`, or the separate
   `energy.battery_charge_sensor` and `energy.battery_discharge_sensor`.
   `energy.battery_soc_sensor` optionally displays the battery state of charge.
-  `energy.battery_discharge_threshold_w` sets which short battery-discharge
-  spike is still tolerated while battery priority is enabled.
+  With battery priority, any measured discharge blocks PV startup. While
+  running, discharge up to `energy.battery_discharge_threshold_w` is tolerated
+  for the PV stop delay. Higher discharge triggers a stop on the next sample.
   `energy.prefer_battery_charging` makes OpenPool release the heat pump only
   when enough PV surplus remains after house consumption and battery charging.
   If the battery is not charging and PV surplus still remains, OpenPool treats
@@ -86,14 +87,15 @@ Especially important:
   temperatures
 
 `Heizung Ein`/manual heat and night swimming are intentional overrides. They
-bypass PV/battery automation, but still require pump flow and the master enable.
+bypass PV/battery automation, but still require the pump switch to be on and
+the master enable. Switch status does not measure physical flow.
 
 If these entities do not match your system, OpenPool may start but cannot make
 reliable decisions or send commands to the correct devices.
 
 ## Installation
 
-1. In Home Assistant, open **Settings -> Add-ons -> Add-on Store**.
+1. In Home Assistant, open **Settings -> Apps** and the store.
 2. Under **Repositories**, add this repository:
    `https://github.com/cococheaf/ha-openpool`
 3. Reload the store and install **OpenPool**.

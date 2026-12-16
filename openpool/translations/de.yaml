@@ -89,7 +89,7 @@ configuration:
         description: Optionaler Sensor für den Ladezustand der Batterie in Prozent.
       battery_discharge_threshold_w:
         name: Entladeschwelle bei Batterie-Priorität
-        description: Batterieentladung bis zu diesem Wert in Watt wird als kurze Lastspitze toleriert. Darüber stoppt OpenPool die Wärmepumpe sofort, wenn Batterieladung bevorzugen aktiv ist.
+        description: Bei Ladepriorität verhindert jede Entladung den PV-Start. Im Betrieb gilt bis zu diesem Wert in Watt die PV-Stoppzeit, darüber stoppt OpenPool beim nächsten Messzyklus.
       prefer_battery_charging:
         name: Batterieladung bevorzugen
         description: OpenPool gibt die Wärmepumpe erst frei, wenn nach Hausverbrauch und aktueller Batterieladung noch genug PV-Überschuss übrig ist. Lädt die Batterie nicht und bleibt trotzdem Überschuss, gilt sie als voll.

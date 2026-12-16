@@ -40,8 +40,10 @@ an. Besonders wichtig sind:
   `energy.positive_battery_value_is_charge` verwendet werden oder getrennt
   `energy.battery_charge_sensor` und `energy.battery_discharge_sensor`.
   `energy.battery_soc_sensor` zeigt optional den Batterie-Ladezustand an.
-  `energy.battery_discharge_threshold_w` legt fest, welche kurze
-  Batterie-Entladespitze bei Batterie-Prioritaet noch toleriert wird.
+  Bei Batterie-Prioritaet verhindert jede gemessene Entladung einen PV-Start.
+  Im Betrieb wird eine Entladung bis `energy.battery_discharge_threshold_w`
+  maximal fuer die PV-Stoppzeit toleriert, darueber erfolgt der Stoppbefehl
+  beim naechsten Messzyklus.
   `energy.prefer_battery_charging` schuetzt die Batterieladung vor der
   Waermepumpenfreigabe. Wenn die Batterie nicht laedt und trotzdem
   PV-Ueberschuss bleibt, behandelt OpenPool sie als voll. Bei aktiver
@@ -50,7 +52,8 @@ an. Besonders wichtig sind:
 - Pumpen- und Heizungssensoren
 
 `Heizung Ein` und `Nachtbaden` sind bewusste manuelle Overrides. Sie umgehen die
-PV-/Batterieautomatik, brauchen aber weiterhin Pumpenflow und Hauptfreigabe.
+PV-/Batterieautomatik, brauchen aber weiterhin einen bestaetigten
+Pumpenschalter und die Hauptfreigabe. Der Schalter misst keinen Durchfluss.
 
 Falsche Entitaeten koennen dazu fuehren, dass OpenPool keine sauberen
 Entscheidungen trifft oder Befehle an das falsche Geraet sendet.

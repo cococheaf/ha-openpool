@@ -41,8 +41,9 @@ Most important:
   `energy.positive_battery_value_is_charge`, or the separate
   `energy.battery_charge_sensor` and `energy.battery_discharge_sensor`.
   `energy.battery_soc_sensor` optionally displays the battery state of charge.
-  `energy.battery_discharge_threshold_w` sets which short battery-discharge
-  spike is still tolerated while battery priority is enabled.
+  With battery priority, any measured discharge blocks PV startup. While
+  running, discharge up to `energy.battery_discharge_threshold_w` is tolerated
+  for the PV stop delay. Higher discharge triggers a stop on the next sample.
   `energy.prefer_battery_charging` protects battery charging before heat-pump
   release. If the battery is not charging and PV surplus still remains,
   OpenPool treats it as full. When battery priority is enabled, configure either
@@ -51,7 +52,8 @@ Most important:
 - Pump and heat pump sensors
 
 `Heizung Ein`/manual heat and night swimming are intentional overrides. They
-bypass PV/battery automation, but still require pump flow and the master enable.
+bypass PV/battery automation, but still require the pump switch to be on and
+the master enable. Switch status does not measure physical flow.
 
 Wrong entities can make OpenPool take bad decisions or send commands to the
 wrong device.

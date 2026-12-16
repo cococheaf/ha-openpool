@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.1.0
+
+- Redesign the touch dashboard for iPad and iPhone with separate live data
+  and history, device status, local assets and system/light/dark modes.
+- Share energy and scheduling calculations between the controller and UI.
+  Account for measured battery flows in house consumption.
+- With priority enabled, prevent PV starts during discharge and limit small
+  discharge spikes to the configured stop stability time. Manual heating
+  and night swimming remain independent of PV release.
+- Handle midnight profiles, daily runtime, forecast errors, restart pulses,
+  missing readings and reconnection. Validate actions and temperature bounds.
+- Remove the generic HA proxy endpoints. Use HA Ingress and the dedicated
+  OpenPool API. No option renames or state migration are required.
+
 ## 2.0.0
 
 - Review and clean up add-on option parsing so invalid or older nested option

@@ -2,23 +2,33 @@
 
 ![OpenPool Desktop Dashboard](../docs/screenshots/openpool-desktop.png)
 
+## Dashboard
+
+The overview groups pump, weather, heating and the next event. The selected
+mode is a request, not a sensor value. Pump status comes from the HA switch,
+not a physical flow sensor. Chlorination is inferred from pump power.
+Water temperature uses the climate reading, falling back to the inlet sensor.
+The target is the saved OpenPool setting.
+
+Open **Live-Daten** for sensor values and energy thresholds, and **Verlauf**
+for the next event and the six most recent controller entries. Missing readings
+are shown as a dash. The theme button cycles between system, light and dark.
+
 ## Home Assistant API
 
 The add-on is configured with `homeassistant_api: true`. At runtime, Home
-Assistant provides `SUPERVISOR_TOKEN`, which the OpenPool server uses to proxy
-selected API calls:
-
-- `GET /api/ha/states/<entity_id>`
-- `POST /api/ha/services/<domain>/<service>`
-
-The browser UI should call the local add-on endpoints instead of storing a
-long-lived access token in the frontend.
+Assistant provides `SUPERVISOR_TOKEN`. Only the server contacts HA. The
+general-purpose `/api/ha/states/...` and `/api/ha/services/...` routes have been
+removed. Clients must use OpenPool's state and action endpoints below or
+authenticate independently with HA. Use HA Ingress: the optional direct port
+does not implement its own authentication.
 
 Daily weather forecasts are read server-side with
 `weather.get_forecasts?return_response` for the configured
-`devices.weather_service` entity. The forecast is cached for 12 hours and
-persisted in the OpenPool state file. Normal one-second sensor polling does not
-read the weather entity.
+`devices.weather_service` entity. The forecast is persisted and refreshed after
+12 hours or at the next local date change. Failed requests retry after 15
+minutes. An unknown forecast does not force a new profile. Normal sensor
+polling does not read the weather entity.
 
 If the Supervisor token is not available in the add-on container, OpenPool can
 fall back to the configured `connection.homeassistant_url` and
@@ -40,7 +50,7 @@ pump runtime counters, pending jobs and command history.
 
 The frontend listens to `GET /api/openpool/events` for live state updates, uses
 `GET /api/openpool/state` as a fallback and sends user actions to
-`POST /api/openpool/action`. This keeps multiple browser sessions in sync and
+`POST /api/openpool/action` with `Content-Type: application/json`. This keeps multiple browser sessions in sync and
 allows automation jobs to continue when the UI is closed.
 
 ## Backups
@@ -59,7 +69,9 @@ switches the heat pump off five minutes early and keeps the pump running for
 flow. If a manual pump-off action happens while the heat pump is running or has
 stopped less than five minutes ago, the pump remains on until the remaining
 run-on time has completed. Restart pulses are intentionally exempt from this
-rule because they only stop the pump for a few seconds.
+rule because they only stop the pump for a few seconds. New restart pulses are
+blocked during run-on and in the five minutes before a scheduled stop.
+Turning off the master switch is an immediate shutdown without run-on.
 
 ## Heat Pump Release
 
@@ -102,6 +114,20 @@ add-back is suppressed above
 `energy.battery_discharge_threshold_w`, and OpenPool turns the heat pump off
 immediately instead of waiting for the normal PV stop stability time. Discharge
 up to this threshold is treated as a short load spike or sensor noise.
+With priority on, **any** measured discharge blocks a new start. During
+operation, discharge up to the threshold is tolerated for at most
+`thresholds.pv_stop_stable_minutes`. Above the threshold, the stop command is
+issued on the next valid controller cycle. Polling, sensor and switch latency
+mean this cannot guarantee zero instantaneous battery draw. Loss of required
+data resets the start timer. Manual heating is unaffected.
+
+House consumption is estimated as PV generation + grid import + battery
+discharge - export - charging. Use power sensors in W or kW, not energy
+counters in kWh. Separate charge, discharge, import and export readings must
+be nonnegative; use a shared meter for signed values. Unconfigured battery
+flows cannot be included. The power
+mix shows sources observed across the house, not an allocation to one load.
+
 OpenPool only enables the heat pump after the pump switch is confirmed on by
 Home Assistant, so the pump load is already represented at the grid meter.
 The add-on options control the heat-pump release with a start threshold, stop
@@ -112,7 +138,7 @@ power stays below the stop threshold for the configured stop stability time
 before switching it off.
 
 Manual heat mode (`Ein`) and `Nachtbaden` are intentional overrides. They still
-require pump flow and the normal master/profile safety gates, but they do not
+require an active pump switch and the normal master/profile gates, but they do not
 use the PV surplus or battery-priority release logic. Use them when heating is
 more important than preserving battery energy.
 
@@ -129,7 +155,9 @@ when the control loop resumes.
 
 ## Pump Profiles
 
-Profile times are configured in the add-on `profiles` section. Nachtbaden uses
+Profile times are configured in the add-on `profiles` section. An end time
+before the start runs into the next day; equal times disable the window.
+Nachtbaden uses
 `profiles.night_swim_duration_hours` as its maximum runtime. The dashboard
 labels, the upcoming task and the automatic Nachtbaden shutdown all use this
 same add-on option.
@@ -143,18 +171,17 @@ manual, scheduled and 12-hour restart pulses.
 
 OpenPool uses the configured Home Assistant weather entity, for example
 `weather.home`, `weather.openweathermap` or another provider-specific weather
-entity, and asks Home Assistant for the daily forecast at most twice per day.
+entity, and asks Home Assistant for the daily forecast as described above.
 The recommendation is intentionally coarse:
 
 - `Badewetter`: `sunny`, `clear-night` or `partlycloudy`.
 - `Schlechtwetter`: strongly cloudy, rain, storms, fog, snow or exceptional
   weather states.
 
-The dashboard shows the resulting daily class and the recommended pump profile.
-The weather card has a persistent `Empfehlung`/`Automatik` switch:
+The pump panel has a persistent `Wetterautomatik` switch:
 
-- `Empfehlung`: OpenPool only displays the recommended pump profile.
-- `Automatik`: OpenPool sets the pump profile to `Badebetrieb` or
+- Off (`Empfehlung`): OpenPool only displays the recommended pump profile.
+- On (`Automatik`): OpenPool sets the pump profile to `Badebetrieb` or
   `Schlechtwetter` according to the cached daily recommendation.
 
 Manual pump-mode changes pause weather automation and switch it back to

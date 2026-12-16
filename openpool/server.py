@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """OpenPool Home Assistant add-on server.
 
-The server owns OpenPool runtime state, serves the tablet UI and proxies Home
-Assistant API calls. Keeping controller state here means every browser sees the
+The server owns OpenPool runtime state, serves the touch UI and calls Home
+Assistant for configured devices. Keeping state here means every browser sees the
 same state and pump runtimes/jobs survive frontend reloads and add-on restarts.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import os
 import sys
 import threading
 import time
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 
@@ -63,6 +65,8 @@ BAD_WEATHER_CONDITIONS = {
 BATHING_WEATHER_CONDITIONS = {"sunny", "clear-night", "partlycloudy"}
 WEATHER_MODE_OPTIONS = {"Empfehlung", "Automatik"}
 WEATHER_MANAGED_PUMP_MODES = {"Badebetrieb", "Schlechtwetter"}
+PUMP_MODES = WEATHER_MANAGED_PUMP_MODES | {"Aus", "Dauerbetrieb", "Nachtbaden"}
+HEATER_MODES = {"Aus", "Ein", "PV-Automatik"}
 
 DEFAULT_ENTITIES = {
     "pump_switch": "switch.poolpumpe",
@@ -179,15 +183,19 @@ LOG_LEVELS = {
 }
 
 
-def read_options() -> dict:
-    if not OPTIONS_PATH.exists():
-        return {}
-
-    try:
-        payload = json.loads(OPTIONS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+@lru_cache(maxsize=1)
+def _read_options_file(path: Path, modified_ns: int, inode: int) -> dict:
+    # All callers treat the cached JSON as read-only.
+    payload = json.loads(path.read_text(encoding="utf-8"))
     return payload if isinstance(payload, dict) else {}
+
+
+def read_options() -> dict:
+    try:
+        stat = OPTIONS_PATH.stat()
+        return _read_options_file(OPTIONS_PATH, stat.st_mtime_ns, stat.st_ino)
+    except (OSError, ValueError):
+        return {}
 
 
 def option_group(options: dict, name: str) -> dict:
@@ -267,7 +275,7 @@ def now_ts() -> float:
 
 
 def today_key() -> str:
-    return time.strftime("%Y-%m-%d", time.localtime())
+    return day_key_for_ts(now_ts())
 
 
 def day_key_for_ts(value: float) -> str:
@@ -316,7 +324,7 @@ def seconds_to_clock(value: float | None) -> str:
     return time.strftime("%H:%M", time.localtime(value))
 
 
-def clock_to_day_ts(value: object, reference_ts: float) -> float | None:
+def clock_to_day_ts(value: object, reference_ts: float, day_offset: int = 0) -> float | None:
     try:
         parsed = time.strptime(str(value), "%H:%M")
     except ValueError:
@@ -327,13 +335,13 @@ def clock_to_day_ts(value: object, reference_ts: float) -> float | None:
         (
             current.tm_year,
             current.tm_mon,
-            current.tm_mday,
+            current.tm_mday + day_offset,
             parsed.tm_hour,
             parsed.tm_min,
             0,
             current.tm_wday,
             current.tm_yday,
-            current.tm_isdst,
+            -1,
         )
     )
 
@@ -380,7 +388,7 @@ class HomeAssistantClient:
             return "connection.auth_mode is openpool_user_token but connection.access_token is empty."
         return "SUPERVISOR_TOKEN is missing and no fallback access token is configured."
 
-    def request(self, method: str, path: str, data: dict | None = None, raw_body: bytes | None = None) -> tuple[int, str, bytes]:
+    def request(self, method: str, path: str, data: dict | None = None) -> tuple[int, str, bytes]:
         credentials = self.credentials()
         if not credentials:
             payload = {
@@ -391,7 +399,7 @@ class HomeAssistantClient:
 
         api_base, token, auth_source = credentials
         self._last_auth_source = auth_source
-        body = json.dumps(data).encode("utf-8") if data is not None else raw_body
+        body = json.dumps(data).encode("utf-8") if data is not None else None
         target_url = f"{api_base}{path}"
         request_log_level = "debug" if method == "GET" else "info"
         log(request_log_level, f"HA {method} {path} via {auth_source}")
@@ -460,6 +468,8 @@ class OpenPoolController:
         self.ha = ha
         self.lock = threading.RLock()
         self.state = self._load_state()
+        self._persisted = None
+        self._reset_pv_tracking()
         self.ha_states: dict[str, dict] = {}
         forecast = self.state.get("weather_forecast")
         self.weather_forecast: list[dict] = forecast if isinstance(forecast, list) else []
@@ -521,8 +531,12 @@ class OpenPoolController:
         except (OSError, json.JSONDecodeError):
             return self._default_state()
 
+        if not isinstance(loaded, dict):
+            return self._default_state()
         state = self._default_state()
         state.update(loaded)
+        if str(state.get("pump_mode")) not in PUMP_MODES:
+            state["pump_mode"] = "Aus"
         if not state.get("pump_mode_started_at"):
             state["pump_mode_started_at"] = now_ts()
         if state.get("pump_mode") == "Dauerbetrieb":
@@ -535,17 +549,32 @@ class OpenPoolController:
             state["continuous_restart_last_at"] = None
         if state.get("heater_mode") == "Wetterautomatik":
             state["heater_mode"] = "PV-Automatik"
+        if str(state.get("heater_mode")) not in HEATER_MODES:
+            state["heater_mode"] = "Aus"
+        state["master_enabled"] = bool_option(state.get("master_enabled"))
         state["heater_start_mode"] = stored_heater_start_mode(state.get("heater_start_mode"))
-        if state.get("weather_mode") not in WEATHER_MODE_OPTIONS:
+        if str(state.get("weather_mode")) not in WEATHER_MODE_OPTIONS:
             state["weather_mode"] = "Empfehlung"
-        state["command_log"] = list(state.get("command_log") or [])[:COMMAND_LOG_LIMIT]
+        history = state.get("command_log")
+        state["command_log"] = [c for c in history if isinstance(c, dict)][:COMMAND_LOG_LIMIT] if isinstance(history, list) else []
+        if not isinstance(state.get("pending_job"), dict) or not state["pending_job"].get("type"):
+            state["pending_job"] = None
+        state["restart_pulses_done"] = option_group(state, "restart_pulses_done")
         return state
 
     def _save_state(self) -> None:
+        # A new sample timestamp alone does not warrant writing to flash.
+        content = dict(self.state)
+        content.pop("updated_at", None)
+        content.pop("pv_last_available_w", None)
+        serialized = json.dumps(content, ensure_ascii=True)
+        if serialized == self._persisted:
+            return
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = STATE_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.state, ensure_ascii=True, indent=2), encoding="utf-8")
         tmp.replace(STATE_PATH)
+        self._persisted = serialized
 
     def options(self) -> dict:
         return read_options()
@@ -619,7 +648,9 @@ class OpenPoolController:
         if not self.heat_pump_enabled():
             for key in HEATER_ENTITY_KEYS:
                 entities.pop(key, None)
-        return {key: value for key, value in entities.items() if str(value or "").strip()}
+        if not self.weather_control_enabled():
+            entities.pop("weather", None)
+        return {key: value.strip() for key, value in entities.items() if isinstance(value, str) and value.strip()}
 
     def use_combined_grid_sensor(self) -> bool:
         energy = self.option_group("energy")
@@ -676,7 +707,12 @@ class OpenPoolController:
             "pump_power_without_chlorinator_w": 450,
             "pump_power_with_chlorinator_w": 500,
         }
-        values.update(self.option_group("thresholds"))
+        configured = self.option_group("thresholds")
+        for key, default in values.items():
+            number = self._threshold_float(configured, key, default)
+            values[key] = number if math.isfinite(number) else default
+        if values["heater_temp_max"] <= values["heater_temp_min"]:
+            values.update(heater_temp_min=18, heater_temp_max=32)
         return values
 
     def poll_interval_seconds(self) -> float:
@@ -700,7 +736,7 @@ class OpenPoolController:
             hours = float(values.get("night_swim_duration_hours") or 10)
         except (TypeError, ValueError):
             hours = 10
-        hours = max(0.1, hours)
+        hours = max(0.1, hours) if math.isfinite(hours) else 10
         values["night_swim_duration_hours"] = hours
         values["night_swim_duration_minutes"] = int(round(hours * 60))
         return values
@@ -715,8 +751,9 @@ class OpenPoolController:
         ]
         duration_s = self.restart_pulse_duration_s()
         for pulse in defaults:
-            options = configured.get(pulse["key"]) or {}
-            pulse.update({key: options[key] for key in pulse.keys() & options.keys()})
+            options = option_group(configured, pulse["key"])
+            pulse["enabled"] = bool_option(options.get("enabled"), pulse["enabled"])
+            pulse["time"] = options.get("time", pulse["time"])
             pulse["duration_s"] = duration_s
         return defaults
 
@@ -735,6 +772,8 @@ class OpenPoolController:
             }
 
         day = self.weather_forecast[0] if self.weather_forecast else {}
+        if self.weather_forecast_error or not isinstance(day, dict):
+            day = {}
         condition = str((day or {}).get("condition") or "").lower()
         if condition in BATHING_WEATHER_CONDITIONS:
             return {
@@ -767,7 +806,7 @@ class OpenPoolController:
         return mode if mode in WEATHER_MANAGED_PUMP_MODES else "Schlechtwetter"
 
     def _apply_weather_pump_mode(self, force: bool = False) -> None:
-        if self.weather_mode() != "Automatik":
+        if self.weather_mode() != "Automatik" or self.weather_recommendation()["category"] == "unknown":
             return
 
         current_mode = str(self.state.get("pump_mode") or "Aus")
@@ -785,16 +824,23 @@ class OpenPoolController:
 
     def snapshot(self) -> dict:
         with self.lock:
-            runtime = self._runtime_snapshot(now_ts())
+            now = now_ts()
+            runtime = self._runtime_snapshot(now)
             heater_start_modes = self.heater_start_modes()
-            self.state["heater_start_mode"] = normalize_heater_start_mode(
-                self.state.get("heater_start_mode"),
-                heater_start_modes,
+            controller = dict(self.state)
+            controller["heater_start_mode"] = normalize_heater_start_mode(
+                self.state.get("heater_start_mode"), heater_start_modes
             )
+            controller["command_log"] = list(self.state["command_log"])
+            controller["restart_pulses_done"] = dict(self.state["restart_pulses_done"])
+            if self.state["pending_job"]:
+                controller["pending_job"] = dict(self.state["pending_job"])
+            controller["heater_target_temp"] = self._target_temperature()
+            controller["weather_mode"] = self.weather_mode()
             return {
-                "controller": dict(self.state),
+                "controller": controller,
                 "runtime": runtime,
-                "connected": self.connected,
+                "connected": self._has_recent_sample(),
                 "last_error": self.last_error,
                 "auth_status": self.ha.auth_status(),
                 "ha_states": self._ui_ha_states(),
@@ -810,8 +856,23 @@ class OpenPoolController:
                 "restart_pulses": self.restart_pulses(),
                 "continuous_restart_interval_s": CONTINUOUS_RESTART_INTERVAL_SECONDS,
                 "heater_start_modes": heater_start_modes,
-                "now": now_ts(),
+                "now": now,
+                "poll_interval_s": self.poll_interval_seconds(),
+                "energy": self._energy_snapshot(),
+                "heater_active": self._heater_is_active(),
+                "pump_scheduled": self._pump_should_run(controller["pump_mode"]),
+                "pre_stop": self._pump_stop_run_on_active(controller["pump_mode"]),
+                "next_event": self._next_event(now),
             }
+
+    def _has_recent_sample(self) -> bool:
+        age = now_ts() - self.state["updated_at"]
+        return self.connected and age <= max(15, 3 * self.poll_interval_seconds())
+
+    def _target_temperature(self) -> float:
+        limits = self.thresholds()
+        value = self._threshold_float(self.state, "heater_target_temp", 28)
+        return max(limits["heater_temp_min"], min(limits["heater_temp_max"], value if math.isfinite(value) else 28))
 
     def _ui_ha_states(self) -> dict:
         entities = self.entities()
@@ -854,11 +915,21 @@ class OpenPoolController:
         del log[COMMAND_LOG_LIMIT:]
 
     def handle_action(self, action: dict) -> dict:
+        if not isinstance(action, dict):
+            raise ValueError("Ungültiger Befehl.")
         action_type = action.get("type")
         with self.lock:
+            if not self._has_recent_sample() and not (action_type == "master" and action.get("enabled") is False):
+                raise ValueError("Keine aktuellen Daten von Home Assistant.")
+            if action_type != "master" and not self.state["master_enabled"]:
+                raise ValueError("Hauptfreigabe ausgeschaltet.")
             if action_type == "master":
                 current_ts = now_ts()
-                self.state["master_enabled"] = bool(action.get("enabled"))
+                if not isinstance(action.get("enabled"), bool):
+                    raise ValueError("Ungültige Hauptfreigabe.")
+                self.state["master_enabled"] = action["enabled"]
+                if not action["enabled"]:
+                    self.state["pending_job"] = None
                 if self.state.get("pump_mode") == "Dauerbetrieb":
                     self.state["continuous_restart_last_at"] = current_ts if self.state["master_enabled"] else None
                 self.command(
@@ -867,7 +938,9 @@ class OpenPoolController:
                 )
                 self._save_state()
             elif action_type == "pump_mode":
-                mode = str(action.get("mode") or "Aus")
+                mode = str(action.get("mode"))
+                if mode not in PUMP_MODES:
+                    raise ValueError("Unbekanntes Pumpenprofil.")
                 if mode != self.state.get("pump_mode"):
                     current_ts = now_ts()
                     self.state["pump_mode_started_at"] = current_ts
@@ -879,9 +952,11 @@ class OpenPoolController:
                 self.command("Pumpenmodus", self.state["pump_mode"])
                 self._save_state()
             elif action_type == "weather_mode":
-                mode = str(action.get("mode") or "Empfehlung")
+                mode = str(action.get("mode"))
                 if mode not in WEATHER_MODE_OPTIONS or not self.weather_control_enabled():
-                    mode = "Empfehlung"
+                    raise ValueError("Wettermodus nicht verfügbar.")
+                if mode == "Automatik" and self.weather_recommendation()["category"] == "unknown":
+                    raise ValueError("Keine aktuelle Wetterempfehlung.")
                 self.state["weather_mode"] = mode
                 self.command("Wettersteuerung", mode)
                 if mode == "Automatik":
@@ -890,9 +965,11 @@ class OpenPoolController:
             elif action_type == "heater_mode":
                 if not self.heat_pump_enabled():
                     return self.snapshot()
-                mode = str(action.get("mode") or "Aus")
+                mode = str(action.get("mode"))
                 if mode == "Wetterautomatik":
                     mode = "PV-Automatik"
+                if mode not in HEATER_MODES:
+                    raise ValueError("Unbekannter Heizmodus.")
                 if mode != self.state.get("heater_mode"):
                     self._reset_pv_tracking()
                 self.state["heater_mode"] = mode
@@ -901,67 +978,91 @@ class OpenPoolController:
             elif action_type == "heater_start_mode":
                 if not self.heat_pump_enabled():
                     return self.snapshot()
-                mode = normalize_heater_start_mode(action.get("mode"), self.heater_start_modes())
+                mode = action.get("mode")
+                if mode not in self.heater_start_modes():
+                    raise ValueError("Unbekannter Startmodus.")
+                if self._heater_is_active():
+                    self._set_heater_operation_mode(mode)
                 self.state["heater_start_mode"] = mode
                 self.command("WP-Startmodus", mode)
                 self._save_state()
-                if self._heater_is_active():
-                    self._set_heater_operation_mode()
             elif action_type == "target_temp":
                 if not self.heat_pump_enabled():
                     return self.snapshot()
-                self.state["heater_target_temp"] = float(action.get("value") or self.state.get("heater_target_temp") or 28)
-                self.command("Zieltemperatur gesetzt", f"{self.state['heater_target_temp']:.1f} Grad")
+                value = action.get("value")
+                limits = self.thresholds()
+                if type(value) not in (int, float) or not limits["heater_temp_min"] <= value <= limits["heater_temp_max"]:
+                    raise ValueError("Zieltemperatur außerhalb des erlaubten Bereichs.")
+                self._set_heater_temperature(value)
+                self.state["heater_target_temp"] = value
+                self.command("Zieltemperatur gesetzt", f"{value:.1f} °C".replace(".", ","))
                 self._save_state()
-                self._set_heater_temperature()
             elif action_type == "restart_pulse":
-                self._start_restart_pulse(self.restart_pulse_duration_s(), "Manueller Restart-Pulse")
+                if (not self.state["master_enabled"] or self.state["pending_job"] or not self._pump_is_active()
+                        or not self._pump_should_run(self.state["pump_mode"])
+                        or self._pump_stop_run_on_active(self.state["pump_mode"])):
+                    raise ValueError("Neustart nur bei laufender Pumpe ohne aktiven Auftrag möglich.")
+                self._start_restart_pulse(self.restart_pulse_duration_s(), "Manueller Chlor-Neustart")
             else:
                 raise ValueError(f"Unknown action type: {action_type}")
 
-        self._apply_control_rules()
-        return self.snapshot()
+            if action_type not in {"target_temp", "heater_start_mode"}:
+                self._apply_control_rules()
+                self._save_state()
+            return self.snapshot()
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
                 self.poll_home_assistant()
-                if self.connected:
-                    self._apply_jobs()
-                    self._apply_control_rules()
+                with self.lock:
+                    if self.connected:
+                        self._apply_jobs()
+                        self._apply_control_rules()
+                    else:
+                        self._reset_pv_tracking()
+                    self._save_state()
             except Exception as err:  # noqa: BLE001 - controller must keep running
-                self.last_error = str(err)
+                with self.lock:
+                    self.last_error = str(err)
+                    self._reset_pv_tracking()
                 log("error", f"controller error: {err}")
             self._stop.wait(self.poll_interval_seconds())
 
     def poll_home_assistant(self) -> None:
         entities = self.entities()
         states: dict[str, dict] = {}
-        success = 0
+        errors = []
 
         for key, entity_id in entities.items():
+            if key == "weather":
+                continue
             try:
-                states[key] = self.ha.json_request("GET", f"/states/{quote(entity_id, safe='')}")  # type: ignore[assignment]
-                success += 1
+                result = self.ha.json_request("GET", f"/states/{quote(entity_id, safe='')}")
+                if isinstance(result, dict):
+                    states[key] = result
             except Exception as err:  # noqa: BLE001
-                self.last_error = str(err)
+                errors.append(str(err))
 
         self._refresh_weather_forecast_if_needed()
 
         with self.lock:
-            self.connected = success >= 2
+            if not self._has_recent_sample():
+                self._reset_pv_tracking()
+            self.connected = bool(states)
+            self.last_error = errors[0] if errors else ""
             self.ha_states = states
             self._track_runtime(states)
             self.state["updated_at"] = now_ts()
-            self._save_state()
 
     def _store_weather_forecast(self, forecast: list[dict], updated_at: float, error: str = "") -> None:
-        self.weather_forecast = forecast
-        self.weather_forecast_updated_at = updated_at
-        self.weather_forecast_error = error
-        self.state["weather_forecast"] = forecast
-        self.state["weather_forecast_updated_at"] = updated_at
-        self.state["weather_forecast_error"] = error
+        with self.lock:
+            self.weather_forecast = forecast
+            self.weather_forecast_updated_at = updated_at
+            self.weather_forecast_error = error
+            self.state["weather_forecast"] = forecast
+            self.state["weather_forecast_updated_at"] = updated_at
+            self.state["weather_forecast_error"] = error
 
     def _refresh_weather_forecast_if_needed(self) -> None:
         if not self.weather_control_enabled():
@@ -974,7 +1075,9 @@ class OpenPoolController:
             return
 
         current_ts = now_ts()
-        if self.weather_forecast and current_ts - self.weather_forecast_updated_at < WEATHER_FORECAST_REFRESH_SECONDS:
+        retry_after = 900 if self.weather_forecast_error else WEATHER_FORECAST_REFRESH_SECONDS
+        if (self.weather_forecast_updated_at and current_ts - self.weather_forecast_updated_at < retry_after
+                and day_key_for_ts(self.weather_forecast_updated_at) == day_key_for_ts(current_ts)):
             return
 
         try:
@@ -992,7 +1095,7 @@ class OpenPoolController:
             if entity_response is None and isinstance(service_response, dict) and service_response:
                 entity_response = next(iter(service_response.values()))
             forecast = entity_response.get("forecast") if isinstance(entity_response, dict) else None
-            if isinstance(forecast, list):
+            if isinstance(forecast, list) and forecast and isinstance(forecast[0], dict):
                 self._store_weather_forecast(forecast[:5], current_ts, "")
             else:
                 self._store_weather_forecast(self.weather_forecast, current_ts, "Keine Tagesvorhersage erhalten.")
@@ -1000,9 +1103,14 @@ class OpenPoolController:
             self._store_weather_forecast(self.weather_forecast, current_ts, str(err))
 
     def _track_runtime(self, states: dict[str, dict]) -> None:
-        current_day = today_key()
         current_ts = now_ts()
+        current_day = day_key_for_ts(current_ts)
         if self.state.get("runtime_day") != current_day:
+            since = self.state.get("pump_running_since")
+            midnight = clock_to_day_ts("00:00", current_ts)
+            if since and midnight and since < midnight:
+                self.state["pump_runtime_total_s"] += int(midnight - since)
+                self.state["pump_running_since"] = midnight
             self.state["runtime_day"] = current_day
             self.state["pump_runtime_today_s"] = 0
             self.state["restart_pulses_done"] = {}
@@ -1047,15 +1155,11 @@ class OpenPoolController:
         if job.get("type") == "restart_pulse_restore":
             if self._pump_is_active():
                 self.state["pending_job"] = None
-                self._save_state()
-                self._apply_control_rules()
                 return
             if current_ts < float(job.get("until") or 0):
                 return
             self.state["pending_job"] = None
-            self.command("Restart-Pulse Restore offen", "Pumpe wurde nicht bestaetigt, Sicherheitslogik wird angewendet.")
-            self._save_state()
-            self._apply_control_rules()
+            self.command("Neustart nicht bestätigt", "Keine Rückmeldung vom Pumpenschalter.")
             return
 
         if current_ts < float(job.get("until") or 0):
@@ -1076,18 +1180,15 @@ class OpenPoolController:
                     "type": "restart_pulse_restore",
                     "until": current_ts + PULSE_RESTORE_GRACE_SECONDS,
                 }
-                self.command("Restart-Pulse fertig", "Pumpe wird wieder eingeschaltet.")
+                self.command("Chlor-Neustart beendet", "Pumpe wird wieder eingeschaltet.")
             else:
                 self.state["pending_job"] = None
-                self.command("Restart-Pulse fertig", "Pumpenprofil wird wieder angewendet.")
-                self._apply_control_rules()
+                self.command("Chlor-Neustart beendet", "Pumpenprofil wird wieder angewendet.")
             self._save_state()
             return
         elif job.get("type") == "pump_run_on":
-            if not self.heat_pump_enabled():
-                self._turn_pump(False)
+            if not self.heat_pump_enabled() or self._pump_should_run(self.state["pump_mode"]):
                 self.state["pending_job"] = None
-                self._save_state()
                 return
             if self._heater_needs_run_on():
                 job["until"] = self._heater_run_on_until(current_ts)
@@ -1095,8 +1196,7 @@ class OpenPoolController:
                 self._turn_pump(True)
                 self._save_state()
                 return
-            self._turn_pump(False)
-            self.command("Pumpennachlauf fertig", "Pumpe nach Heizungs-Nachlauf ausgeschaltet.")
+            self.command("Pumpennachlauf beendet", "Nachlaufzeit abgelaufen.")
 
         self.state["pending_job"] = None
         self._save_state()
@@ -1104,7 +1204,8 @@ class OpenPoolController:
     def _apply_scheduled_pulses(self) -> None:
         self._apply_weather_pump_mode()
         pump_mode = str(self.state.get("pump_mode") or "Aus")
-        if not self.state.get("master_enabled") or pump_mode == "Aus" or not self._pump_should_run(pump_mode):
+        if (not self.state.get("master_enabled") or not self._pump_is_active()
+                or not self._pump_should_run(pump_mode) or self._pump_stop_run_on_active(pump_mode)):
             return
 
         current_ts = now_ts()
@@ -1128,7 +1229,7 @@ class OpenPoolController:
             if done.get(key):
                 continue
             done[key] = True
-            self._start_restart_pulse(self.restart_pulse_duration_s(), f"Automatischer {pulse['key']}")
+            self._start_restart_pulse(self.restart_pulse_duration_s(), "Geplanter Chlor-Neustart")
             break
 
     def _continuous_restart_due_ts(self, current_ts: float) -> float:
@@ -1147,11 +1248,15 @@ class OpenPoolController:
         self._start_restart_pulse(self.restart_pulse_duration_s(), "12h-Restart Dauerbetrieb")
 
     def _apply_control_rules(self) -> None:
-        if self.state.get("pending_job"):
-            return
-
         master_enabled = bool(self.state.get("master_enabled"))
         pump_mode = str(self.state.get("pump_mode") or "Aus")
+        job = self.state.get("pending_job")
+        if job:
+            if not master_enabled or (job.get("type") == "pump_run_on" and self._pump_should_run(pump_mode)):
+                self.state["pending_job"] = None
+            else:
+                self._reset_pv_tracking()
+                return
         heater_mode = str(self.state.get("heater_mode") or "Aus")
         heat_pump_enabled = self.heat_pump_enabled()
         if heater_mode == "Wetterautomatik":
@@ -1178,32 +1283,23 @@ class OpenPoolController:
         self._apply_weather_pump_mode()
         pump_mode = str(self.state.get("pump_mode") or "Aus")
 
-        if pump_mode == "Aus":
-            self._reset_pv_tracking()
-            self._turn_heater(False)
-            if heat_pump_enabled and self._heater_needs_run_on():
-                self._start_pump_run_on("Pumpennachlauf gestartet", "Heizung war kuerzlich aktiv.")
-            else:
-                self._turn_pump(False)
-            self._save_state()
-            return
-
         pump_should_run = self._pump_should_run(pump_mode)
 
         if not pump_should_run:
             self._reset_pv_tracking()
             self._turn_heater(False)
             if heat_pump_enabled and self._heater_needs_run_on():
-                self._start_pump_run_on("Pumpennachlauf gestartet", "Profilende erreicht, Heizung war kuerzlich aktiv.")
+                self._start_pump_run_on("Pumpennachlauf gestartet", "Heizung war kürzlich aktiv.")
             else:
                 self._turn_pump(False)
             self._save_state()
             return
 
-        self._turn_pump(True)
-
         if not self._pump_is_active():
+            self._reset_pv_tracking()
             self._turn_heater(False)
+            if (self.ha_states.get("pump_switch") or {}).get("state") == "off":
+                self._turn_pump(True)
             self._save_state()
             return
 
@@ -1211,7 +1307,7 @@ class OpenPoolController:
             self._reset_pv_tracking()
             if self._heater_is_active():
                 self._turn_heater(False)
-                self.command("Heizung vor Pumpenstopp AUS", "Pumpe bleibt fuer den Schutz-Nachlauf aktiv.")
+                self.command("Heizung vor Pumpenstopp AUS", "Pumpe bleibt für den Nachlauf aktiv.")
             self._save_state()
             return
 
@@ -1235,15 +1331,21 @@ class OpenPoolController:
         return self._pump_should_run_at(pump_mode, now_ts())
 
     def _pump_should_run_at(self, pump_mode: str, reference_ts: float) -> bool:
-        profile = self.profile()
-        current_time = time.strftime("%H:%M", time.localtime(reference_ts))
         if pump_mode in {"Dauerbetrieb", "Nachtbaden"}:
             return True
-        if pump_mode == "Badebetrieb":
-            return str(profile["pump_start"]) <= current_time < str(profile["pump_end"])
-        if pump_mode == "Schlechtwetter":
-            return str(profile["bad_weather_start"]) <= current_time < str(profile["bad_weather_end"])
-        return False
+        start, end = self._profile_times(pump_mode, reference_ts)
+        if start is None or end is None:
+            return False
+        if end < start:
+            return reference_ts >= start or reference_ts < end
+        return start <= reference_ts < end
+
+    def _profile_times(self, mode: str, now: float, day: int = 0) -> tuple[float | None, float | None]:
+        if mode not in WEATHER_MANAGED_PUMP_MODES:
+            return None, None
+        profile = self.profile()
+        key = "pump" if mode == "Badebetrieb" else "bad_weather"
+        return clock_to_day_ts(profile[f"{key}_start"], now, day), clock_to_day_ts(profile[f"{key}_end"], now, day)
 
     def _night_swim_expired(self) -> bool:
         max_minutes = float(self.profile().get("night_swim_duration_minutes") or 600)
@@ -1283,15 +1385,60 @@ class OpenPoolController:
 
     def _profile_end_ts(self, pump_mode: str, current_ts: float) -> float | None:
         profile = self.profile()
-        if pump_mode == "Badebetrieb" and self._pump_should_run_at(pump_mode, current_ts):
-            return clock_to_day_ts(profile.get("pump_end"), current_ts)
-        if pump_mode == "Schlechtwetter" and self._pump_should_run_at(pump_mode, current_ts):
-            return clock_to_day_ts(profile.get("bad_weather_end"), current_ts)
+        if pump_mode in WEATHER_MANAGED_PUMP_MODES and self._pump_should_run_at(pump_mode, current_ts):
+            _, end = self._profile_times(pump_mode, current_ts)
+            if end is not None and end <= current_ts:
+                _, end = self._profile_times(pump_mode, current_ts, 1)
+            return end
         if pump_mode == "Nachtbaden":
             max_minutes = float(profile.get("night_swim_duration_minutes") or 600)
             started_at = float(self.state.get("pump_mode_started_at") or current_ts)
             end_ts = started_at + max(1, max_minutes) * 60
             return end_ts if end_ts > current_ts else None
+        return None
+
+    def _next_event(self, now: float) -> dict | None:
+        job = self.state.get("pending_job")
+        if job:
+            title = {"pump_run_on": "Ende des Pumpennachlaufs", "restart_pulse": "Pumpe wieder einschalten",
+                     "restart_pulse_restore": "Pumpenstart prüfen"}.get(job.get("type"), "Chlorsystem neu starten")
+            return {"title": title, "at": job.get("until") or now}
+        mode = self.state["pump_mode"]
+        if not self.state["master_enabled"] or mode == "Aus":
+            return None
+        if not self._pump_should_run_at(mode, now):
+            for day in (0, 1):
+                start, end = self._profile_times(mode, now, day)
+                if start and end and start > now and start != end:
+                    return {"title": "Pumpenstart", "at": start}
+            return None
+
+        candidates = []
+        stop = self._profile_end_ts(mode, now)
+        if stop:
+            candidates.append((stop, "Nachtbaden endet" if mode == "Nachtbaden" else "Pumpenstopp"))
+            if self._heater_is_active() and stop - RUN_ON_SECONDS > now:
+                candidates.append((stop - RUN_ON_SECONDS, "Heizung ausschalten"))
+        if mode == "Dauerbetrieb":
+            candidates.append((self._continuous_restart_due_ts(now), "Chlorsystem neu starten"))
+        else:
+            for pulse in self.restart_pulses():
+                for day in (0, 1):
+                    at = clock_to_day_ts(pulse["time"], now, day)
+                    if not pulse["enabled"] or not at or at <= now or not self._pump_should_run_at(mode, at):
+                        continue
+                    if stop and self.heat_pump_enabled() and at >= stop - RUN_ON_SECONDS:
+                        continue
+                    if not self.state["restart_pulses_done"].get(f"{day_key_for_ts(at)}:{pulse['key']}"):
+                        candidates.append((at, "Chlorsystem neu starten"))
+        limits = self._pv_release_settings()
+        for key, delay, title in (("pv_above_since", "start_stable_s", "PV-Start prüfen"),
+                                  ("pv_below_since", "stop_stable_s", "PV-Stopp prüfen")):
+            if self.state.get(key):
+                candidates.append((self.state[key] + limits[delay], title))
+        if candidates:
+            at, title = min(candidates)
+            return {"at": at, "title": title}
         return None
 
     def _apply_pv_heating(self, pump_should_run: bool) -> None:
@@ -1302,22 +1449,21 @@ class OpenPoolController:
             self._reset_pv_tracking()
             self._turn_heater(False)
             return
-        available = self._pv_available_watts()
-        if available is None:
+        energy = self._energy_snapshot()
+        available = energy["available_w"]
+        if available is None or energy["blocked"]:
             self._reset_pv_tracking()
             self._turn_heater(False)
             return
 
         current_ts = now_ts()
-        config = self._pv_release_settings()
+        config = energy["limits"]
         self.state["pv_last_available_w"] = round(available, 1)
         if self._heater_is_active():
             self.state["pv_above_since"] = None
-            if self._battery_priority_discharge_active():
-                self._turn_heater(False)
-                self.state["pv_below_since"] = None
-                return
-            if available < config["stop_w"]:
+            # A small discharge is tolerated for the stop stability window,
+            # not indefinitely just because the compressor load is added back.
+            if available < config["stop_w"] or (energy["priority"] and energy["discharge_w"]):
                 if not self.state.get("pv_below_since"):
                     self.state["pv_below_since"] = current_ts
                 if current_ts - float(self.state["pv_below_since"]) >= config["stop_stable_s"]:
@@ -1329,7 +1475,7 @@ class OpenPoolController:
             return
 
         self.state["pv_below_since"] = None
-        if available >= config["start_w"]:
+        if available > 0 and available >= config["start_w"]:
             if not self.state.get("pv_above_since"):
                 self.state["pv_above_since"] = current_ts
             if current_ts - float(self.state["pv_above_since"]) >= config["start_stable_s"]:
@@ -1368,41 +1514,31 @@ class OpenPoolController:
         self.state["pv_below_since"] = None
         self.state["pv_last_available_w"] = None
 
-    def _pv_available_watts(self) -> float | None:
-        grid_import, pv_export = self._grid_import_export_watts()
-        battery_charge, battery_discharge = self._battery_charge_discharge_watts()
-        if grid_import is None or pv_export is None or battery_charge is None or battery_discharge is None:
-            return None
-
-        # Grid export minus import is the surplus that remains after house load.
-        # With battery priority enabled, current battery charging is protected:
-        # only surplus that remains after house load and battery charging can
-        # start the heat pump. If the battery is neither charging nor
-        # discharging, visible surplus is treated as "battery full".
-        # Discharge always reduces release.
-        available = pv_export - grid_import - battery_discharge
-        if not self.prefer_battery_charging():
-            available += battery_charge
-        can_add_heater_load = not self._battery_priority_discharge_active(battery_discharge)
-        if self._heater_is_active() and can_add_heater_load:
-            available += abs(self._entity_power_watts("heater_power") or 0)
-        return available
-
-    def _battery_priority_discharge_active(self, battery_discharge: float | None = None) -> bool:
-        if not self.prefer_battery_charging():
-            return False
-        if battery_discharge is None:
-            _battery_charge, battery_discharge = self._battery_charge_discharge_watts()
-        if battery_discharge is None:
-            return False
-        return battery_discharge > self.battery_discharge_threshold_w()
-
-    def _calculated_house_consumption_watts(self) -> float | None:
-        pv_generation = self._entity_power_watts("pv_generation")
-        grid_import, pv_export = self._grid_import_export_watts()
-        if pv_generation is None or pv_export is None or grid_import is None:
-            return None
-        return pv_generation - pv_export + grid_import
+    def _energy_snapshot(self) -> dict:
+        """One balance for both PV control and the dashboard."""
+        pv = self._entity_power_watts("pv_generation")
+        imported, exported = self._grid_import_export_watts()
+        charge, discharge = self._battery_charge_discharge_watts()
+        priority = self.prefer_battery_charging()
+        running = self._heater_is_active()
+        # Only a running compressor gets the short-discharge tolerance.
+        tolerance = self.battery_discharge_threshold_w() if running else 0
+        blocked = priority and discharge is not None and discharge > tolerance
+        available = house = None
+        if None not in (imported, exported, charge, discharge):
+            # The meter already accounts for the house and current charging.
+            available = exported - imported - discharge
+            if pv is not None:
+                house = max(0, pv - available - charge)
+            if not priority:
+                available += charge
+            if running and not blocked:
+                available += abs(self._entity_power_watts("heater_power") or 0)
+        return {
+            "pv_w": pv, "import_w": imported, "export_w": exported, "house_w": house,
+            "charge_w": charge, "discharge_w": discharge, "available_w": available,
+            "priority": priority, "blocked": blocked, "limits": self._pv_release_settings(),
+        }
 
     def _grid_import_export_watts(self) -> tuple[float | None, float | None]:
         if self.use_combined_grid_sensor():
@@ -1415,9 +1551,9 @@ class OpenPoolController:
 
         grid_import = self._entity_power_watts("grid_import")
         pv_export = self._entity_power_watts("pv_export")
-        if grid_import is None or pv_export is None:
+        if grid_import is None or pv_export is None or grid_import < 0 or pv_export < 0:
             return None, None
-        return max(0.0, grid_import), max(0.0, pv_export)
+        return grid_import, pv_export
 
     def _battery_charge_discharge_watts(self) -> tuple[float | None, float | None]:
         if not self.battery_logic_enabled():
@@ -1442,14 +1578,14 @@ class OpenPoolController:
         discharge = 0.0
         if charge_configured:
             charge_value = self._entity_power_watts("battery_charge")
-            if charge_value is None:
+            if charge_value is None or charge_value < 0:
                 return None, None
-            charge = max(0.0, charge_value)
+            charge = charge_value
         if discharge_configured:
             discharge_value = self._entity_power_watts("battery_discharge")
-            if discharge_value is None:
+            if discharge_value is None or discharge_value < 0:
                 return None, None
-            discharge = max(0.0, discharge_value)
+            discharge = discharge_value
         return charge, discharge
 
     def _state_power_watts(self, state: dict | None) -> float | None:
@@ -1459,8 +1595,11 @@ class OpenPoolController:
             value = float(str(state.get("state")).replace(",", "."))
         except (TypeError, ValueError):
             return None
-        unit = str((state.get("attributes") or {}).get("unit_of_measurement") or "").lower()
-        return value * 1000 if "kw" in unit else value
+        unit = str((state.get("attributes") or {}).get("unit_of_measurement") or "").strip().lower()
+        if unit not in {"", "w", "kw"}:
+            return None
+        watts = value * 1000 if unit == "kw" else value
+        return watts if math.isfinite(watts) else None
 
     def _entity_power_watts(self, key: str) -> float | None:
         return self._state_power_watts(self.ha_states.get(key))
@@ -1535,31 +1674,32 @@ class OpenPoolController:
                     log("warning", f"could not set heat pump operation mode: {err}")
         self.command("Heizung EIN" if enabled else "Heizung AUS", "Schaltbefehl an Home Assistant gesendet.")
 
-    def _set_heater_temperature(self) -> None:
+    def _set_heater_temperature(self, target: float | None = None) -> None:
         if not self.heat_pump_enabled():
             return
         entity_id = self.entities().get("heater_climate")
         if entity_id and entity_domain(entity_id) == "climate":
-            self.ha.service("climate", "set_temperature", entity_id=entity_id, data={"temperature": self.state["heater_target_temp"]})
+            value = self._target_temperature() if target is None else target
+            self.ha.service("climate", "set_temperature", entity_id=entity_id, data={"temperature": value})
 
-    def _set_heater_operation_mode(self) -> None:
+    def _set_heater_operation_mode(self, mode: str | None = None) -> None:
         if not self.heat_pump_enabled():
             return
         entity_id = self.entities().get("heater_operation_mode")
         if not entity_id:
             return
-        option = self._heater_operation_mode_target()
+        option = mode or self._heater_operation_mode_target()
         current = self._current_heater_operation_mode()
         if current and current.lower() == option.lower():
             self.state["heater_start_mode"] = option
             return
-        self.state["heater_start_mode"] = option
         self.ha.service(
             "select",
             "select_option",
             entity_id=entity_id,
             data={"option": option},
         )
+        self.state["heater_start_mode"] = option
 
     def _heater_operation_mode_target(self) -> str:
         return normalize_heater_start_mode(self.state.get("heater_start_mode"), self.heater_start_modes())
@@ -1575,6 +1715,7 @@ class OpenPoolController:
 
     def _start_restart_pulse(self, duration_s: int, title: str) -> None:
         current_ts = now_ts()
+        self._reset_pv_tracking()
         duration_s = normalize_restart_pulse_duration(duration_s)
         pump_mode = str(self.state.get("pump_mode") or "Aus")
         restore_pump = bool(self.state.get("master_enabled")) and self._pump_should_run(pump_mode)
@@ -1586,7 +1727,7 @@ class OpenPoolController:
         }
         if self.state.get("pump_mode") == "Dauerbetrieb":
             self.state["continuous_restart_last_at"] = current_ts
-        self.command(title, f"Pumpe fuer {duration_s} Sekunden ausgeschaltet.")
+        self.command(title, f"Pumpe für {duration_s} Sekunden ausgeschaltet.")
         self._save_state()
 
 
@@ -1606,7 +1747,7 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class OpenPoolHandler(BaseHTTPRequestHandler):
-    server_version = "OpenPool/2.0.0"
+    server_version = "OpenPool/2.1.0"
     protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:
@@ -1628,9 +1769,8 @@ class OpenPoolHandler(BaseHTTPRequestHandler):
             self._send_event_stream()
             return
 
-        if parsed.path.startswith("/api/ha/states/"):
-            entity_id = unquote(parsed.path.removeprefix("/api/ha/states/"))
-            self._proxy_ha("GET", f"/states/{quote(entity_id, safe='')}")
+        if parsed.path.startswith("/api/"):
+            self._send_json({"error": "Not found"}, status=404)
             return
 
         self._serve_static(parsed.path)
@@ -1639,6 +1779,10 @@ class OpenPoolHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
 
         if parsed.path == "/api/openpool/action":
+            if self.headers.get_content_type() != "application/json":
+                self.close_connection = True
+                self._send_json({"error": "JSON required"}, status=415)
+                return
             try:
                 action = json.loads(self._read_body().decode("utf-8") or "{}")
                 self._send_json(CONTROLLER.handle_action(action))
@@ -1648,11 +1792,7 @@ class OpenPoolHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(err)}, status=502)
             return
 
-        if parsed.path.startswith("/api/ha/services/"):
-            service_path = parsed.path.removeprefix("/api/ha/services/")
-            self._proxy_ha("POST", f"/services/{service_path}", raw_body=self._read_body())
-            return
-
+        self.close_connection = True
         self._send_json({"error": "Not found"}, status=404)
 
     def _read_body(self) -> bytes:
@@ -1676,20 +1816,11 @@ class OpenPoolHandler(BaseHTTPRequestHandler):
             self.rfile.read(2)
         return b"".join(chunks) or b"{}"
 
-    def _proxy_ha(self, method: str, path: str, raw_body: bytes | None = None) -> None:
-        status, content_type, payload = HA.request(method, path, raw_body=raw_body)
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self._send_no_cache_headers()
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
     def _serve_static(self, request_path: str) -> None:
         relative = request_path.lstrip("/") or "index.html"
         target = (WWW_ROOT / relative).resolve()
 
-        if not str(target).startswith(str(WWW_ROOT)) or not target.exists() or target.is_dir():
+        if not target.is_relative_to(WWW_ROOT) or not target.is_file():
             target = WWW_ROOT / "index.html"
 
         content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
